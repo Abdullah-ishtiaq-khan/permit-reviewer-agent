@@ -74,6 +74,8 @@ def review_application(tb, app_id: str, audit=None) -> dict:
     for agent, fn in STEPS:
         try:
             out = fn(tb, pkg)
+            if not out:      # every module reports at least a pass / n/a per rule; empty = not implemented or broke
+                raise NotImplementedError("returned no results")
             results += out
             _say(audit, "reasoning", fn.__name__, agent=agent, outputs={"results": len(out)})
         except NotImplementedError:
