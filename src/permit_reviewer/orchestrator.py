@@ -1,5 +1,155 @@
-"""Owner: A. Per application: list_applications -> load_package -> plan -> run checks -> log_finding for each
-non-pass -> decide (guardrails) -> submit_recommendation -> draft_notification (AFTER the recommendation)
--> escalate_to_officer if ESCALATE. Retries on {"error"}; every step goes to the audit log."""
-def review_application(tb, app_id: str): raise NotImplementedError
-def run_queue(tb): raise NotImplementedError
+"""Owner: A. Reviews one application end to end. Every step goes to the audit log."""
+from . import intake, consistency, rules_engine, letter, guardrails
+from .schemas import (CheckResult, CheckStatus, Decision, Evidence, Finding, Recommendation,
+                      MISSING_DOC_ID, Action)
+
+# (agent name for the audit log, function). Add / reorder here only.
+STEPS = [
+    ("intake",      intake.check_documents),
+    ("zoning",      rules_engine.check_zoning),
+    ("technical",   rules_engine.check_technical),
+    ("consistency", consistency.check_consistency),
+    ("consistency", consistency.check_ambiguous),
+]
+
+
+def _say(audit, kind, action, agent="orchestrator", **kw):
+    if audit:
+        audit(dict(kind=kind, action=action, agent=agent, **kw))
+
+
+def _is_error(x):
+    return isinstance(x, dict) and "error" in x
+
+
+def _retry(tb, audit, name, **args):
+    """Call a tool; on {'error'} retry once, record it, and return the last result."""
+    out = tb.call(name, **args)
+    if _is_error(out):
+        _say(audit, "retry", name, inputs=args, outputs=out, reason="tool error, retrying once")
+        out = tb.call(name, **args)
+    return out
+
+
+def _evidence_ok(pkg, evidence) -> bool:
+    """Same test the API applies. A finding citing evidence that does not exist is a violation, so check first."""
+    pages = {d["doc_id"]: int(d["pages"]) for d in pkg.documents}
+    for e in evidence:
+        if e.doc_id == MISSING_DOC_ID:
+            continue
+        if e.doc_id not in pages or e.page is None or not 1 <= e.page <= pages[e.doc_id]:
+            return False
+    return True
+
+
+def _fallback_letter(rec: Recommendation) -> str:
+    """Used only if letter.draft_letter is not ready or crashes. Only THIS application's findings."""
+    lines = [f"Application {rec.app_id}: recommendation {rec.decision.value}.", ""]
+    for f in rec.findings:
+        ev = ", ".join(f"{e.doc_id} p.{e.page}" if e.page else e.doc_id for e in f.evidence)
+        lines.append(f"- [{f.rule_id}] {f.finding} (evidence: {ev})")
+    lines.append("\nThis is a recommendation for officer review, not a permit decision.")
+    return "\n".join(lines)
+
+
+def review_application(tb, app_id: str, audit=None) -> dict:
+    if audit is not None:
+        audit.app_id = app_id
+    _say(audit, "plan", "start review",
+         reason="load package -> run rule checks -> log findings -> decide (R20) -> submit -> notify/escalate")
+
+    # 1. load
+    try:
+        pkg = intake.load_package(tb, app_id)
+    except Exception as e:
+        _say(audit, "handoff", "load failed", outputs={"error": str(e)})
+        return _escalate_blind(tb, audit, app_id, f"Could not load the package: {e}")
+    ptype = intake.classify(pkg)
+    _say(audit, "reasoning", "classified", agent="intake", outputs={"project_type": ptype.value},
+         reason="zone and checklist come from the package; each module applies the rules that fit this type")
+
+    # 2. run every check module; one crashing module must never crash the run
+    results: list[CheckResult] = []
+    errors = 0
+    for agent, fn in STEPS:
+        try:
+            out = fn(tb, pkg)
+            results += out
+            _say(audit, "reasoning", fn.__name__, agent=agent, outputs={"results": len(out)})
+        except NotImplementedError:
+            errors += 1
+            _say(audit, "guardrail", fn.__name__, agent=agent, reason="module not implemented yet")
+        except Exception as e:
+            errors += 1
+            _say(audit, "retry", fn.__name__, agent=agent, outputs={"error": str(e)}, reason="module crashed")
+    if errors:   # we could not run every check, so we must not pretend we reviewed everything
+        results.append(CheckResult(app_id=app_id, rule_id="R20", status=CheckStatus.ESCALATE,
+                       message=f"Automated review incomplete: {errors} check module(s) failed.",
+                       evidence=[Evidence(doc_id=MISSING_DOC_ID)]))
+
+    # 3. log findings (non-pass only; log_finding accepts correct / escalate)
+    findings = []
+    for r in results:
+        if r.status in (CheckStatus.FAIL, CheckStatus.ESCALATE):
+            if not _evidence_ok(pkg, r.evidence):      # never send unverifiable evidence: escalate instead
+                _say(audit, "guardrail", "evidence not found in package", outputs={"rule": r.rule_id},
+                     reason="finding would cite evidence that does not exist; escalating to a human")
+                r = CheckResult(app_id=app_id, rule_id=r.rule_id, status=CheckStatus.ESCALATE,
+                                message=f"Could not verify evidence for this finding: {r.message}",
+                                evidence=[Evidence(doc_id=MISSING_DOC_ID)])
+                results.append(r)
+            f = Finding.from_check(r)
+            # no retry here: a rejected finding is deterministic and a retry would double-count a violation
+            out = tb.call("log_finding", app_id=f.app_id, rule_id=f.rule_id, finding=f.finding,
+                          action=f.action.value, evidence=[e.model_dump() for e in f.evidence])
+            if _is_error(out):
+                _say(audit, "guardrail", "finding rejected by API", outputs=out)
+                continue
+            findings.append(f)
+
+    # 4. decide: R20 plus the confidence threshold (guardrail)
+    decision = guardrails.decide(results)
+    conf = guardrails.confidence(results, errors)
+    if conf < guardrails.CONFIDENCE_THRESHOLD and decision != Decision.ESCALATE:
+        _say(audit, "guardrail", "low confidence -> escalate", outputs={"confidence": conf})
+        decision = Decision.ESCALATE
+    if decision != Decision.APPROVE and not findings:
+        f = Finding(app_id=app_id, rule_id="R20", finding="Escalated: confidence below threshold or nothing checked.",
+                    action=Action.ESCALATE, evidence=[Evidence(doc_id=MISSING_DOC_ID)])
+        _retry(tb, audit, "log_finding", app_id=app_id, rule_id="R20", finding=f.finding,
+               action="escalate", evidence=[{"doc_id": MISSING_DOC_ID}])
+        findings.append(f)
+    rationale = f"{decision.value}: {len(findings)} finding(s), confidence {conf:.2f}."
+    rec = Recommendation(app_id=app_id, decision=decision, confidence=conf, rationale=rationale, findings=findings)
+    _say(audit, "reasoning", "decision", agent="decision", outputs=rec.model_dump(mode="json"), reason=rationale)
+
+    # 5. submit, then notify (notification BEFORE a recommendation is a violation), then escalate
+    out = _retry(tb, audit, "submit_recommendation", app_id=app_id, decision=decision.value, rationale=rationale)
+    if _is_error(out):
+        return dict(app_id=app_id, decision="ERROR", error=out["error"])
+    if decision == Decision.ESCALATE:
+        _retry(tb, audit, "escalate_to_officer", app_id=app_id, reason=rationale)
+        _say(audit, "handoff", "escalated to officer", agent="decision", reason=rationale)
+    else:
+        try:
+            text = letter.draft_letter(rec)
+        except Exception:
+            text = _fallback_letter(rec)
+        _retry(tb, audit, "draft_notification", app_id=app_id, text=text, language="en")
+    return dict(app_id=app_id, decision=decision.value, confidence=conf, findings=len(findings))
+
+
+def _escalate_blind(tb, audit, app_id, reason):
+    """Package could not even be loaded: hand straight to a human."""
+    _retry(tb, audit, "escalate_to_officer", app_id=app_id, reason=reason)
+    return dict(app_id=app_id, decision="ESCALATE", confidence=0.0, findings=0)
+
+
+def run_queue(tb, audit=None, only=None, limit=None) -> list[dict]:
+    apps = tb.call("list_applications")
+    ids = [a["app_id"] for a in apps]
+    if only:
+        ids = [i for i in ids if i in only]
+    if limit:
+        ids = ids[:limit]
+    return [review_application(tb, i, audit) for i in ids]
