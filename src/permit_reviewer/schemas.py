@@ -127,5 +127,5 @@ class AuditEntry(BaseModel):
     kind: str           # plan | tool_call | reasoning | retry | handoff | guardrail
     action: str
     inputs: dict = {}
-    outputs: dict = {}
+    outputs: Any = None     # tool results can be dicts or lists
     reason: str = ""
