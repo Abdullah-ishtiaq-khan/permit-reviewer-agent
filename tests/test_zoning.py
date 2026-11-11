@@ -32,3 +32,8 @@ def test_fitout_not_applicable(run):
 def test_every_checked_rule_cites_evidence(run):
     for r in run("A02").values():
         assert r.status.value == "n/a" or r.evidence
+
+
+def test_roof_room_counts_in_extension_far(run):
+    # A21: roof room 973.4 m2 is in the area schedule and in the declared GFA
+    assert run("A21")["R11"].status.value == "fail"

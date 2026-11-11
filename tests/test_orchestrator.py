@@ -59,3 +59,14 @@ def test_prompt_sees_no_free_text_from_documents(tmp_path, monkeypatch):
     llm = FakeLLM("ok")
     o.review_application(tb, "A01", log, llm)
     assert "stair enclosure" not in llm.seen[0]
+
+
+def test_invalid_pages_are_dropped_not_cited(tmp_path, monkeypatch):
+    o, api, tb, log = setup(tmp_path, monkeypatch)
+    from permit_reviewer.schemas import CheckResult, CheckStatus, Evidence
+    def fake(tb, pkg):   # A21-D4 has 6 pages: page 8 does not exist, page 5 does
+        return [CheckResult(app_id=pkg.app_id, rule_id="R11", status=CheckStatus.FAIL, message="far",
+                            evidence=[Evidence(doc_id="A21-D4", page=5), Evidence(doc_id="A21-D4", page=8)])]
+    monkeypatch.setattr(o, "STEPS", [("zoning", fake)])
+    r = o.review_application(tb, "A21", log)
+    assert r["decision"] == "REQUEST CORRECTIONS" and api.run_summary()["violations"] == []

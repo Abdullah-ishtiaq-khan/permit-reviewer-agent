@@ -46,10 +46,9 @@ def _calc(tb: Toolbox, expr: str, fallback: float) -> float:
     return fallback
 
 
-def _floor_fields(pkg: Package, new_only: bool) -> list[ExtractedField]:
-    fs = [f for f in pkg.fields if f.document_type == DRAW and f.field.startswith("floor area - ")]
-    return [f for f in fs if ("(new extension)" in f.field) == new_only] if new_only else \
-           [f for f in fs if "(new extension)" not in f.field]
+def _floor_fields(pkg: Package) -> list[ExtractedField]:
+    """Every floor area in the drawings' area schedule (new floors, roof rooms, mezzanines...). Same set R12 sums."""
+    return [f for f in pkg.fields if f.document_type == DRAW and f.field.startswith("floor area - ")]
 
 
 def _plot_area(pkg: Package):
@@ -123,7 +122,7 @@ def _coverage(tb, pkg):
 def _far(tb, pkg):
     plot, pf = _plot_area(pkg)
     new_only = pkg.form["project_type"] == "villa extension"
-    fs = _floor_fields(pkg, new_only=new_only)
+    fs = _floor_fields(pkg)
     if not fs:
         raise Unreadable("no floor areas found in the drawings' area schedule", _doc_evidence(pkg, DRAW))
     vals, ev = [], [pf.evidence()]
