@@ -1,5 +1,5 @@
 """Run the agent:  python run.py --app A01 A02   |   python run.py --limit 10   |   python run.py"""
-import argparse, sys
+import argparse, json, sys
 sys.path.insert(0, "src"); sys.path.insert(0, "data")
 from p12_permit_review_api import PermitReviewAPI
 from permit_reviewer.tools import Toolbox
@@ -23,3 +23,13 @@ for r in out:
 s = api.run_summary()
 print(f"\nreviewed {s['reviewed']}/{s['total']} | violations: {len(s['violations'])}" + (f" {s['violations']}" if s["violations"] else ""))
 if llm: print("LLM calls:", llm.calls)
+
+# predictions for eval/score.py:  python eval/score.py --predictions runs/predictions.json --answers <answer key json>
+pred = {}
+for r in s["recommendations"]:
+    pred[r["app_id"]] = {"app_id": r["app_id"], "decision": r["decision"], "findings": []}
+for f in s["findings"]:
+    if f["app_id"] in pred:
+        pred[f["app_id"]]["findings"].append({"rule_id": f["rule_id"], "evidence": f["evidence"]})
+json.dump(list(pred.values()), open("runs/predictions.json", "w"), indent=1)
+print("wrote runs/predictions.json")
