@@ -161,6 +161,104 @@ def check_zoning(tb: Toolbox, pkg: Package) -> list[CheckResult]:
     return out
 
 
+def _required_numeric(pkg: Package, field: str):
+    """Read an exact drawing field; missing or unreadable data requires escalation."""
+    return _read(pkg, DRAW, field)
+
+
+def _whole(value, field, evidence):
+    import math
+    if not math.isfinite(value) or value < 0 or not value.is_integer():
+        raise Unreadable(f"{field} must be a non-negative whole number", evidence)
+    return int(value)
+
+
+def _gfa_from_drawings(pkg: Package):
+    """R13: sum the documented area schedule, including existing GFA for extensions."""
+    extension = pkg.form.get("project_type") == "villa extension"
+    fields = _floor_fields(pkg)
+    if not fields:
+        raise Unreadable("floor area schedule missing in drawings", _doc_evidence(pkg, DRAW))
+    values, evidence = [], []
+    for f in fields:
+        v = _num(f.value)
+        if v is None or not __import__('math').isfinite(v) or v < 0:
+            raise Unreadable(f"invalid floor area: {f.field}", f.evidence())
+        values.append(v)
+        evidence.append(f.evidence())
+    if extension:
+        v, f = _read(pkg, DRAW, "existing building GFA (m2)")
+        if not __import__('math').isfinite(v) or v < 0:
+            raise Unreadable("invalid existing building GFA", f.evidence())
+        values.append(v)
+        evidence.append(f.evidence())
+    return sum(values), evidence
+
+
+def _parking(pkg: Package) -> CheckResult:
+    """R13 exactly as written in the supplied workbook's Rulebook sheet."""
+    import math
+    provided, pf = _required_numeric(pkg, "parking spaces shown")
+    provided = _whole(provided, "parking spaces shown", pf.evidence())
+    zone = pkg.zoning.get("zone")
+    evidence = [pf.evidence()]
+    if zone == "R1":
+        required = 2
+        basis = "2 spaces per villa"
+    elif zone == "R2":
+        units = _num(pkg.form.get("residential_units"))
+        form_evidence = _doc_evidence(pkg, "application form")
+        if units is None:
+            raise Unreadable("residential_units missing from application form", form_evidence)
+        required = _whole(units, "residential_units", form_evidence)
+        evidence.append(form_evidence)
+        basis = "1 space per residential unit"
+    elif zone in ("C1", "I1"):
+        area_per_space = {"C1": 50, "I1": 200}[zone]
+        gfa, gfa_evidence = _gfa_from_drawings(pkg)
+        evidence.extend(gfa_evidence)
+        required = math.ceil(gfa / area_per_space)
+        basis = f"ceil({gfa:g} m2 GFA / {area_per_space} m2 per space)"
+    else:
+        raise Unreadable(f"unknown or missing zone {zone!r}", pf.evidence())
+    result = _cmp(pkg, "R13", "Parking", provided, required, "spaces", evidence, ">=")
+    result.message += f" Calculation: {basis}."
+    return result
+
+
+def _fire_exits(pkg: Package) -> CheckResult:
+    """R14: zoning width, and at least two exits only when load is above 50."""
+    import math
+    width, wf = _required_numeric(pkg, "narrowest fire exit width (m)")
+    count, cf = _required_numeric(pkg, "fire exits")
+    load, lf = _required_numeric(pkg, "design occupant load")
+    evidence = [wf.evidence(), cf.evidence(), lf.evidence()]
+    if not math.isfinite(width) or width <= 0:
+        raise Unreadable("fire exit width is invalid", wf.evidence())
+    count = _whole(count, "fire exits", cf.evidence())
+    load = _whole(load, "design occupant load", lf.evidence())
+    minimum = _num(pkg.zoning.get("min_fire_exit_width_m"))
+    if minimum is None or not math.isfinite(minimum) or minimum <= 0:
+        raise Unreadable("zoning fire-exit width is missing or invalid", wf.evidence())
+    required_exits = 2 if load > 50 else 1
+    ok = width + EPS >= minimum and count >= required_exits
+    return _res(pkg, "R14", CheckStatus.PASS if ok else CheckStatus.FAIL,
+                expected=f"width >= {minimum:g} m; exits >= {required_exits} (load {load})",
+                observed=f"narrowest width {width:g} m; exits {count}",
+                msg=f"R14: narrowest exit width {width:g} m vs required {minimum:g} m; "
+                    f"{count} exits vs required {required_exits} for occupant load {load}. "
+                    + ("Compliant." if ok else "Correction required."),
+                ev=evidence)
+
+
 def check_technical(tb: Toolbox, pkg: Package) -> list[CheckResult]:
-    """R13 parking (round up, per zone rule), R14 fire exit width and 2-exit rule above load 50."""
-    return []
+    """R13 parking and R14 fire exits; never guess an absent measurement."""
+    results = []
+    for rule, check in (("R13", _parking), ("R14", _fire_exits)):
+        try:
+            results.append(check(pkg))
+        except Unreadable as exc:
+            results.append(_res(pkg, rule, CheckStatus.ESCALATE,
+                                msg=f"Cannot decide: {exc.msg}. Human review required; no value guessed.",
+                                ev=[exc.evidence]))
+    return results
