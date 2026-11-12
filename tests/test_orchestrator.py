@@ -70,3 +70,45 @@ def test_invalid_pages_are_dropped_not_cited(tmp_path, monkeypatch):
     monkeypatch.setattr(o, "STEPS", [("zoning", fake)])
     r = o.review_application(tb, "A21", log)
     assert r["decision"] == "REQUEST CORRECTIONS" and api.run_summary()["violations"] == []
+
+def test_read_tool_retries_after_transient_failure():
+    from permit_reviewer.tools import Toolbox
+
+    class FlakyAPI:
+        def __init__(self):
+            self.calls = 0
+
+        def call(self, name, args):
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("temporary connection failure")
+            return {"applications": []}
+
+    api = FlakyAPI()
+    tb = Toolbox(api, retries=2)
+
+    result = tb.call("list_applications")
+
+    assert result == {"applications": []}
+    assert api.calls == 2
+
+
+def test_persistent_tool_failure_returns_error_without_crashing():
+    from permit_reviewer.tools import Toolbox
+
+    class BrokenAPI:
+        def __init__(self):
+            self.calls = 0
+
+        def call(self, name, args):
+            self.calls += 1
+            raise RuntimeError("service unavailable")
+
+    api = BrokenAPI()
+    tb = Toolbox(api, retries=2)
+
+    result = tb.call("list_applications")
+
+    assert "error" in result
+    assert "service unavailable" in result["error"]
+    assert api.calls == 3
