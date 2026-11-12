@@ -126,27 +126,56 @@ def review_application(tb, app_id: str, audit=None, llm=None) -> dict:
 
     # 3. log findings (non-pass only; log_finding accepts correct / escalate)
     findings = []
+    corrected_results = []
+
     for r in results:
         if r.status in (CheckStatus.FAIL, CheckStatus.ESCALATE):
             good = _valid_evidence(pkg, r.evidence)
-            if len(good) != len(r.evidence):           # never cite evidence that does not exist
-                _say(audit, "guardrail", "dropped invalid evidence", outputs={"rule": r.rule_id, "kept": len(good)},
-                     reason="some cited pages do not exist in the document; kept only valid citations")
+
+            if len(good) != len(r.evidence):
+                _say(
+                    audit,
+                    "guardrail",
+                    "dropped invalid evidence",
+                    outputs={"rule": r.rule_id, "kept": len(good)},
+                    reason="Some cited pages do not exist; only valid citations are kept.",
+                )
+
                 if good:
                     r = r.model_copy(update={"evidence": good})
-                else:                                  # nothing citable: cannot state this finding -> human
-                    r = CheckResult(app_id=app_id, rule_id=r.rule_id, status=CheckStatus.ESCALATE,
-                                    message=f"Could not verify evidence for this finding: {r.message}",
-                                    evidence=[Evidence(doc_id=MISSING_DOC_ID)])
-                results = [x for x in results if x is not None]
+                else:
+                    r = CheckResult(
+                        app_id=app_id,
+                        rule_id=r.rule_id,
+                        status=CheckStatus.ESCALATE,
+                        message=f"Could not verify evidence for this finding: {r.message}",
+                        evidence=[Evidence(doc_id=MISSING_DOC_ID)],
+                    )
+
+            corrected_results.append(r)
+
             f = Finding.from_check(r)
-            # no retry here: a rejected finding is deterministic and a retry would double-count a violation
-            out = tb.call("log_finding", app_id=f.app_id, rule_id=f.rule_id, finding=f.finding,
-                          action=f.action.value, evidence=[e.model_dump() for e in f.evidence])
+
+            out = tb.call(
+                "log_finding",
+                app_id=f.app_id,
+                rule_id=f.rule_id,
+                finding=f.finding,
+                action=f.action.value,
+                evidence=[e.model_dump() for e in f.evidence],
+            )
+
             if _is_error(out):
                 _say(audit, "guardrail", "finding rejected by API", outputs=out)
                 continue
+
             findings.append(f)
+
+        else:
+            corrected_results.append(r)
+
+    results = corrected_results
+
 
     # 4. decide: R20 plus the confidence threshold (guardrail)
     decision = guardrails.decide(results)
