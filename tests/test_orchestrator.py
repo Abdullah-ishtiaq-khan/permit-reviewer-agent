@@ -30,7 +30,7 @@ def test_llm_plan_and_rationale_are_logged_and_used(tmp_path, monkeypatch):
     o, api, tb, log = setup(tmp_path, monkeypatch)
     llm = FakeLLM("R10 failed: coverage exceeds the zone limit.")
     r = o.review_application(tb, "A01", log, llm)
-    assert r["decision"] == "REQUEST CORRECTIONS" and llm.calls == 2
+    assert r["decision"] == "REQUEST CORRECTIONS" and llm.calls == 1
     assert "R10 failed" in api.recs["A01"]["rationale"]
     assert api.run_summary()["violations"] == []
 
