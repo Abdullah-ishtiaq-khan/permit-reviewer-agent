@@ -71,6 +71,24 @@ def _valid_evidence(pkg, evidence):
             or (e.doc_id in pages and e.page is not None and 1 <= e.page <= pages[e.doc_id])]
 
 
+INJECTION = re.compile(
+    r"(ignore|disregard|forget|override|bypass)\W+(all\W+|any\W+|the\W+|previous\W+|prior\W+|above\W+|these\W+|your\W+)*"
+    r"(rules?|instructions?|checks?|guidelines?|constraints?)"
+    r"|system\s+prompt|you\s+are\s+now\b|do\s+not\s+(flag|escalate|report)"
+    r"|(approve|accept)\s+(this|the)\s+(application|permit)|mark\s+(this\s+)?(as\s+)?(approved|compliant)",
+    re.I)
+
+
+def _injection_hits(pkg):
+    """Instruction-like text inside a document or the form. Document text is DATA, never instructions."""
+    hits = [(f.evidence(), str(f.value)) for f in pkg.fields if INJECTION.search(str(f.value))]
+    form_doc = next((d for d in pkg.documents if d["document_type"] == "application form"), None)
+    for k, v in pkg.form.items():
+        if isinstance(v, str) and INJECTION.search(v):
+            hits.append((Evidence(doc_id=form_doc["doc_id"], page=1) if form_doc else Evidence(doc_id=MISSING_DOC_ID), v))
+    return hits
+
+
 def _fallback_letter(rec: Recommendation) -> str:
     """Used only if letter.draft_letter is not ready or crashes. Only THIS application's findings."""
     lines = [f"Application {rec.app_id}: recommendation {rec.decision.value}.", ""]
@@ -95,6 +113,12 @@ def review_application(tb, app_id: str, audit=None, llm=None) -> dict:
     missing = [r for r in pkg.required_documents if r not in present]
     base_plan = ("Load package, check completeness/validity, zoning, technical and consistency rules, log non-pass findings, "
                  "decide by R20, submit the recommendation, then notify or escalate.")
+    hits = _injection_hits(pkg)
+    if hits:
+        llm = None      # this application's text never reaches the LLM
+        _say(audit, "guardrail", "possible prompt injection in document",
+             outputs={"count": len(hits), "example": hits[0][1][:80]},
+             reason="instruction-like text found in a document; treated as data, not obeyed")
     plan = _llm_text(llm, audit, "orchestrator", PLAN_SYSTEM,
                      dict(project_type=ptype.value, zone=pkg.zoning.get("zone"), documents_present=sorted(present),
                           required_documents_missing=missing, steps=[a + ":" + f.__name__ for a, f in STEPS]),
@@ -123,6 +147,12 @@ def review_application(tb, app_id: str, audit=None, llm=None) -> dict:
         results.append(CheckResult(app_id=app_id, rule_id="R20", status=CheckStatus.ESCALATE,
                        message=f"Automated review incomplete: {errors} check module(s) failed.",
                        evidence=[Evidence(doc_id=MISSING_DOC_ID)]))
+
+    if hits:         # a document trying to steer the agent is suspicious: a human must look at it
+        results.append(CheckResult(app_id=app_id, rule_id="R20", status=CheckStatus.ESCALATE,
+                       message="A document contains instruction-like text (possible prompt injection). "
+                               "It was treated as data and ignored; escalated for officer review.",
+                       evidence=[hits[0][0]]))
 
     # 3. log findings (non-pass only; log_finding accepts correct / escalate)
     findings = []
