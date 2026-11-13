@@ -2,6 +2,8 @@
 
 check_zoning is DONE (R05-R11 + R17). C still owns check_technical (R13 parking, R14 fire exits)."""
 import re
+import math
+from .intake import parse_number
 from .schemas import (CheckResult, CheckStatus, Evidence, Package, ExtractedField, MISSING_DOC_ID)
 from .tools import Toolbox
 
@@ -21,29 +23,107 @@ def _doc_evidence(pkg: Package, doc_type: str) -> Evidence:
     return Evidence(doc_id=d["doc_id"], page=1) if d else Evidence(doc_id=MISSING_DOC_ID)
 
 
-def _num(x):
-    try:
-        return float(x)
-    except (TypeError, ValueError):
+
+def _num(x, unit=None, allow_zero=True):
+    """
+    Read numeric values safely.
+
+    unit:
+        None   = accept supported units
+        "m"    = metres only
+        "m2"   = square metres only
+        ""     = no unit (counts or ratios)
+    """
+    value = parse_number(x, allow_zero=allow_zero)
+
+    if value is None:
         return None
+
+    if unit is not None and isinstance(x, str):
+        text = x.strip().lower()
+        match = re.fullmatch(
+            r"([+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)"
+            r"\s*(m2|m²|m)?",
+            text,
+        )
+
+        if match is None:
+            return None
+
+        actual_unit = match.group(2) or ""
+        actual_unit = actual_unit.replace("m²", "m2")
+
+        if actual_unit and actual_unit != unit:
+            return None
+
+    return value
 
 
 def _read(pkg: Package, doc_type: str, field: str):
     f = pkg.get(doc_type, field)
     if f is None:
         raise Unreadable(f"'{field}' not found in {doc_type}", _doc_evidence(pkg, doc_type))
-    v = _num(f.value)
+    
+    if "(m2)" in field or "(m²)" in field:
+        expected_unit = "m2"
+    elif "(m)" in field:
+        expected_unit = "m"
+    elif field in (
+        "parking spaces shown",
+        "fire exits",
+        "design occupant load",
+    ):
+        expected_unit = ""
+    else:
+        expected_unit = None
+
+    v = _num(f.value, unit=expected_unit)
+
     if v is None:
         raise Unreadable(f"'{field}' in {doc_type} is not readable as a number ({f.value!r})", f.evidence())
     return v, f
 
 
-def _calc(tb: Toolbox, expr: str, fallback: float) -> float:
-    """Exact arithmetic through the API's calculate tool (shows in the audit log); python fallback if it errors."""
-    out = tb.call("calculate", expression=expr)
-    if isinstance(out, dict) and "result" in out:
-        return float(out["result"])
-    return fallback
+
+
+def _calc(
+    tb: Toolbox,
+    expr: str,
+    fallback: float,
+    evidence: Evidence | None = None,
+) -> float:
+    """Calculate safely and cite the source document on failure."""
+    source = evidence or Evidence(doc_id="documents_list")
+
+    try:
+        out = tb.call("calculate", expression=expr)
+    except Exception as exc:
+        raise Unreadable(
+            f"calculator tool failed: {exc}",
+            source,
+        ) from exc
+
+    if not isinstance(out, dict) or "result" not in out:
+        raise Unreadable(
+            "calculator returned no result",
+            source,
+        )
+
+    try:
+        value = float(out["result"])
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise Unreadable(
+            "calculator returned an invalid number",
+            source,
+        ) from exc
+
+    if not math.isfinite(value):
+        raise Unreadable(
+            "calculator returned a non-finite number",
+            source,
+        )
+
+    return value
 
 
 def _floor_fields(pkg: Package) -> list[ExtractedField]:
@@ -51,12 +131,26 @@ def _floor_fields(pkg: Package) -> list[ExtractedField]:
     return [f for f in pkg.fields if f.document_type == DRAW and f.field.startswith("floor area - ")]
 
 
+
 def _plot_area(pkg: Package):
-    """Title deed is the legal reference (R03). Falls back to the site plan only if there is no deed."""
+    """Use the title deed as the legal plot-area reference."""
     for dt in (DEED, SITE):
         if pkg.get(dt, "plot area (m2)") is not None:
-            return _read(pkg, dt, "plot area (m2)")
-    raise Unreadable("plot area not found on the title deed or site plan", _doc_evidence(pkg, DEED))
+            area, field = _read(pkg, dt, "plot area (m2)")
+
+            if not math.isfinite(area) or area <= 0:
+                raise Unreadable(
+                    "plot area must be greater than zero",
+                    field.evidence(),
+                )
+
+            return area, field
+
+    raise Unreadable(
+        "plot area not found on the title deed or site plan",
+        _doc_evidence(pkg, DEED),
+    )
+
 
 
 def _res(pkg, rule, status, expected=None, observed=None, msg="", ev=None):
@@ -73,12 +167,32 @@ def _cmp(pkg, rule, label, value, limit, unit, ev, op="<="):
                 f"{label}: {value:g}{u} {'meets' if ok else 'does not meet'} the zone requirement of {word} {limit:g}{u}.", ev)
 
 
+def _zone_limit(pkg, key, evidence, positive=True):
+    """Read a zoning limit without guessing missing values."""
+    raw = pkg.zoning.get(key)
+    value = _num(raw)
+
+    if value is None or not math.isfinite(value):
+        raise Unreadable(
+            f"zoning limit '{key}' is missing or invalid",
+            evidence,
+        )
+
+    if positive and value <= 0:
+        raise Unreadable(
+            f"zoning limit '{key}' must be positive",
+            evidence,
+        )
+
+    return value
+
+
 def _setbacks(pkg):
     z, out = pkg.zoning, []
     for rule, label, field, key in [("R05", "Front setback", "front setback (m)", "min_front_setback_m"),
                                     ("R06", "Side setback (minimum)", "side setback (m) - minimum", "min_side_setback_m"),
                                     ("R07", "Rear setback", "rear setback (m)", "min_rear_setback_m")]:
-        out.append((rule, lambda r=rule, l=label, fl=field, k=key: (lambda v, f: _cmp(pkg, r, l, v, float(z[k]), "m", [f.evidence()], ">="))(*_read(pkg, SITE, fl))))
+        out.append((rule, lambda r=rule, l=label, fl=field, k=key: (lambda v, f: _cmp(pkg, r, l, v, _zone_limit(pkg, k, _doc_evidence(pkg, SITE)), "m", [f.evidence()], ">="))(*_read(pkg, SITE, fl))))
     return out
 
 
@@ -91,7 +205,7 @@ def _height(pkg):
         if m and float(m.group(2)) > 3.0:
             total, note = v + float(m.group(2)), f" (includes {m.group(1)} enclosure of {m.group(2)} m, above the 3 m exclusion)"
             ev.append(roof.evidence())
-    r = _cmp(pkg, "R08", "Building height", total, float(pkg.zoning["max_height_m"]), "m", ev)
+    r = _cmp(pkg, "R08", "Building height", total, _zone_limit(pkg, "max_height_m", f.evidence()), "m", ev)
     r.message = r.message.replace("Building height:", "Building height" + note + ":", 1)
     return r
 
@@ -101,7 +215,7 @@ def _floors(pkg):
     ev = _doc_evidence(pkg, "application form")
     if n is None:
         raise Unreadable("floors_above_ground is missing on the application form", ev)
-    return _cmp(pkg, "R09", "Floors above ground", n, float(pkg.zoning["max_floors"]), "", [ev])
+    return _cmp(pkg, "R09", "Floors above ground", n, 	_zone_limit(pkg, "max_floors", ev), "", [ev])
 
 
 def _coverage(tb, pkg):
@@ -112,9 +226,14 @@ def _coverage(tb, pkg):
     if ext:
         ex, ef = _read(pkg, DRAW, "existing footprint (m2)")
         parts.append(ex); ev.append(ef.evidence())
-    cov = _calc(tb, f"({' + '.join(f'{p:g}' for p in parts)}) / {plot:g}", sum(parts) / plot)
+    cov = _calc(
+        tb,
+        f"({' + '.join(f'{p:g}' for p in parts)}) / {plot:g}",
+        sum(parts) / plot,
+        evidence=pf.evidence(),
+    )
     r = _cmp(pkg, "R10", "Plot coverage" + (" (existing + new, R17)" if ext else ""),
-             cov, float(pkg.zoning["max_coverage"]), "", ev)
+             cov, _zone_limit(pkg, "max_coverage", pf.evidence()), "", ev)
     r.observed = f"{cov:.4f} ({sum(parts):g} m2 / {plot:g} m2)"
     return r
 
@@ -134,9 +253,14 @@ def _far(tb, pkg):
     if new_only:
         ex, ef = _read(pkg, DRAW, "existing building GFA (m2)")
         vals.append(ex); ev.append(ef.evidence())
-    far = _calc(tb, f"({' + '.join(f'{v:g}' for v in vals)}) / {plot:g}", sum(vals) / plot)
+    far = _calc(
+        tb,
+        f"({' + '.join(f'{v:g}' for v in vals)}) / {plot:g}",
+        sum(vals) / plot,
+        evidence=pf.evidence(),
+    )
     r = _cmp(pkg, "R11", "Floor area ratio" + (" (existing + new, R17)" if new_only else ""),
-             far, float(pkg.zoning["max_far"]), "", ev)
+             far, 	_zone_limit(pkg, "max_far", pf.evidence()), "", ev)
     r.observed = f"{far:.4f} ({sum(vals):g} m2 / {plot:g} m2)"
     return r
 
