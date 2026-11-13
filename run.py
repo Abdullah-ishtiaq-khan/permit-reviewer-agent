@@ -10,9 +10,11 @@ import os
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--app", nargs="*"); ap.add_argument("--limit", type=int)
+ap.add_argument("--scenario", default="practice", choices=["practice", "hidden"])
+ap.add_argument("--key", help="organizer answer-key workbook (hidden scenarios only)")
 a = ap.parse_args()
 os.makedirs("runs", exist_ok=True); open("runs/audit.jsonl", "w").close()
-api = PermitReviewAPI("practice", data_xlsx="data/P12_Permit_Reviewer_Data.xlsx")
+api = PermitReviewAPI(a.scenario, data_xlsx="data/P12_Permit_Reviewer_Data.xlsx", key_xlsx=a.key)
 llm = get_llm()
 print("LLM:", f"{llm.provider}/{llm.model}" if llm else "none (offline deterministic mode)")
 types = {x["app_id"]: x["project_type"] for x in api.call("list_applications")}
