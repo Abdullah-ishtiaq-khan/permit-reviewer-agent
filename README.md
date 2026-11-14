@@ -136,3 +136,20 @@ Python, pandas, openpyxl, numpy, Pydantic, pytest. Optional LLM: Llama 3.1 8B se
 - R18 and R19 read free text with pattern matching. Unusual wording escalates to a human instead of being decided.
 - The confidence score is a simple rule-based value, not a calibrated probability.
 - English only.
+
+## Optional demos
+
+**Streamlit interactive demo:**
+
+```powershell
+pip install streamlit
+streamlit run demo/app.py
+```
+
+**Standalone HTML report (no server required):**
+
+```powershell
+python demo/make_report.py
+```
+
+Run `python run.py` first. The HTML report is generated at `demo/report.html` and can be opened in any browser.
