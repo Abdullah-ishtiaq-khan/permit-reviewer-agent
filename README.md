@@ -1,3 +1,5 @@
+Technical report: docs/Technical_Report_final.pdf
+
 # Building Permit Reviewer Agent
 
 AgentX@CCI 2026 · Problem 12 (Building Permit Reviewer) · College of Computing and Informatics, University of Sharjah
