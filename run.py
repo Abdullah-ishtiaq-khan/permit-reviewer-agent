@@ -10,7 +10,7 @@ import os
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--app", nargs="*"); ap.add_argument("--limit", type=int)
-ap.add_argument("--scenario", default="practice", choices=["practice", "hidden"])
+ap.add_argument("--scenario", default="practice")
 ap.add_argument("--key", help="organizer answer-key workbook (hidden scenarios only)")
 a = ap.parse_args()
 os.makedirs("runs", exist_ok=True); open("runs/audit.jsonl", "w").close()
