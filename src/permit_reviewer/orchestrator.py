@@ -244,10 +244,19 @@ def review_application(tb, app_id: str, audit=None, llm=None) -> dict:
     return dict(app_id=app_id, decision=decision.value, confidence=conf, findings=len(findings))
 
 
+
 def _escalate_blind(tb, audit, app_id, reason):
     """Package could not even be loaded: hand straight to a human."""
+    # Record the escalation as a proper finding + recommendation (R20, evidence = documents list) so the
+    # review is counted as completed, then hand it to a human officer.
+    logged = tb.call("log_finding", app_id=app_id, rule_id="R20", finding=reason[:400], action="escalate",
+                     evidence=[dict(doc_id=MISSING_DOC_ID)])
+    if not _is_error(logged):
+        _retry(tb, audit, "submit_recommendation", app_id=app_id, decision="ESCALATE", rationale=reason[:400])
+    else:
+        _say(audit, "guardrail", "blind escalation finding rejected", outputs=logged)
     _retry(tb, audit, "escalate_to_officer", app_id=app_id, reason=reason)
-    return dict(app_id=app_id, decision="ESCALATE", confidence=0.0, findings=0)
+    return dict(app_id=app_id, decision="ESCALATE", confidence=0.0, findings=1 if not _is_error(logged) else 0)
 
 
 def run_queue(tb, audit=None, only=None, limit=None, llm=None) -> list[dict]:
