@@ -1,12 +1,62 @@
-Technical report: docs/Technical_Report_final.pdf
+<div align="center">
 
 # Building Permit Reviewer Agent
 
-AgentX@CCI 2026 · Problem 12 (Building Permit Reviewer) · College of Computing and Informatics, University of Sharjah
+**An AI agent that reviews building-permit packages against a 20-rule rulebook, shows its proof for every finding, and never approves on its own.**
+
+![Python](https://img.shields.io/badge/python-3.10%2B-blue)
+![Tests](https://img.shields.io/badge/tests-pytest-brightgreen)
+![License](https://img.shields.io/badge/license-MIT-lightgrey)
+![LLM](https://img.shields.io/badge/LLM-optional%20(local%20Llama%203.1)-purple)
+
+AgentiX@CCI 2026 · Problem 12 · College of Computing and Informatics, University of Sharjah
+
+📄 [Technical report](docs/Technical_Report_final.pdf)
+
+</div>
+
+---
+
+## Contents
+[Overview](#overview) · [At a glance](#at-a-glance) · [Quick start](#quick-start) · [Run options](#run-options) · [Optional local LLM](#optional-local-llm-for-the-explanation-text) · [Outputs](#outputs) · [How it works](#how-it-works) · [Guardrails](#guardrails-enforced-in-code) · [Results](#results-on-the-40-practice-applications) · [Tests](#tests) · [Demos](#optional-demos) · [Known limits](#known-limits) · [Team](#team)
+
+## Overview
 
 An agent that reviews a building-permit application package against the municipality rulebook (R01–R20) and the zoning table, then **recommends** `APPROVE`, `REQUEST CORRECTIONS` or `ESCALATE`. Every finding cites a rule ID, a document and a page. The agent never issues a permit: a human officer signs every approval.
 
 **Design principle: code decides, the LLM only writes text.** All checks (setbacks, height, coverage, FAR, parking, fire exits, expiry, registers, arithmetic) run in plain Python. The decision follows rule R20 in code. A local LLM is used only to write a short explanation of a decision, and it cannot change that decision. The whole agent also runs without any LLM.
+
+> **Note:** the practice data workbook, the mock municipality API (`p12_permit_review_api.py`) and `common.py` belong to the AgentiX@CCI organizers and are not included in this repository. Without them, `smoke_test.py` and `run.py` cannot run, and the tests that need them skip themselves.
+
+## At a glance
+
+| | |
+|---|---|
+| **Input** | One permit application package (form, documents, extracted values with page numbers) |
+| **Output** | `APPROVE` (recommendation only), `REQUEST CORRECTIONS` or `ESCALATE`, with rule ID, document and page for every finding |
+| **Who decides** | Plain Python code, following rule R20. The LLM only writes a short explanation |
+| **Safety** | No final-approval option exists; unclear, missing or contradicting values go to a human officer |
+| **Needs an LLM?** | No. The whole agent also runs offline |
+
+```mermaid
+flowchart TD
+    A[Run: python run.py] --> B[Orchestrator loads one application<br/>and builds the review plan]
+    B --> C{Hidden instructions<br/>in documents?}
+    C -- yes --> X[Flag in audit log<br/>and ESCALATE]
+    C -- no --> D1[intake.py<br/>papers and licences]
+    C -- no --> D2[rules_engine.py<br/>zoning and technical]
+    C -- no --> D3[consistency.py<br/>do documents agree?]
+    D1 --> E[Decision by rule R20<br/>guardrails.py]
+    D2 --> E
+    D3 --> E
+    E --> F1[APPROVE<br/>recommendation only]
+    E --> F2[REQUEST CORRECTIONS]
+    E --> F3[ESCALATE to officer]
+    F1 --> G[Applicant letter + audit log]
+    F2 --> G
+    F3 --> G
+    X --> G
+```
 
 ## What it produces for each application
 1. A structured review: every rule checked, pass / fail / escalate / not applicable, with evidence (document ID and page)
@@ -14,7 +64,7 @@ An agent that reviews a building-permit application package against the municipa
 3. A drafted applicant notification (corrections list or approval), containing only that application's findings
 4. An audit log of every plan step, tool call, retry, guardrail event and hand-off (`runs/audit.jsonl`)
 
-## Quick start (one command after setup)
+## Quick start
 
 Requirements: Python 3.10+.
 
@@ -50,7 +100,7 @@ python run.py             # reviews all 40 practice applications
 | `python run.py` | All 40 practice applications |
 | `python run.py --app A01 A02` | Only the listed applications |
 | `python run.py --limit 5` | The first 5 applications |
-| `python run.py --scenario hidden --key <answer-key.xlsx>` | Hidden scenarios (organizer key workbook) |
+| `python run.py --scenario hidden --key <answer-key.xlsx>` | Hidden scenarios (organizer key workbook). Other scenario names are passed through to the API |
 | `python time_run.py` | Timing, no LLM |
 | `python time_run.py --llm --limit 5` | Timing with the LLM |
 | `pytest -q` | All tests |
@@ -64,7 +114,7 @@ The agent works with no LLM. To add the short explanation of each decision, run 
 ollama pull llama3.1:8b
 ollama serve
 pip install openai              # only used as a client for the local server
-copy .env.example .env
+copy .env.example .env          # macOS/Linux: cp .env.example .env
 ```
 
 Edit `.env`:
@@ -112,13 +162,18 @@ Other files: `schemas.py` (shared Pydantic data shapes), `guardrails.py` (R20 de
 - **Letters contain only that application's findings**, and are drafted only after the recommendation is submitted.
 - **Prompt injection.** Document text is treated as data. Instruction-like text inside a document or form is flagged in the audit log, never obeyed, never shown to the LLM, and the application is escalated to an officer.
 - **Tool failures.** Read-only tools are retried; a persistent failure becomes a clear error and an escalation, never a crash. A crashing check module cannot stop the run.
+- **Unloadable packages.** An application that cannot be loaded (for example an unknown project type) is recorded as an `ESCALATE` recommendation and handed to a human officer.
 - **The LLM cannot change a decision.** Its output is length-limited and rejected if it mentions another application.
 
 ## Results on the 40 practice applications
 
-- 40 of 40 reviewed, 0 rule violations
-- Decisions: 18 approve (recommendation), 16 request corrections, 6 escalate
-- Runtime: about 0.5 s without an LLM. With a local Llama 3.1 8B, only applications with findings call the LLM, about 12 s per call on our laptop.
+| Measure | Result |
+|---|---|
+| Applications reviewed | 40 of 40 |
+| Rule violations | 0 |
+| Decisions | 18 approve (recommendation) · 16 request corrections · 6 escalate |
+| Runtime without an LLM | about 0.5 s for all 40 |
+| Runtime with local Llama 3.1 8B | only applications with findings call the LLM, about 12 s per call on our laptop |
 
 ## Tests
 
@@ -126,11 +181,27 @@ Other files: `schemas.py` (shared Pydantic data shapes), `guardrails.py` (R20 de
 pytest -q
 ```
 
-Covers each rule (pass, fail, boundary values, missing and unreadable values), number and date parsing, the letter, tool failure and retry handling, invalid-evidence handling, the prompt-injection guard, and the scoring validator. Tests that need the competition data skip themselves if `data/` is empty.
+Covers each rule (pass, fail, boundary values, missing and unreadable values), number and date parsing, the letter, tool failure and retry handling, invalid-evidence handling, unloadable packages, the prompt-injection guard, and the scoring validator. Tests that need the competition data skip themselves if `data/` is empty.
+
+## Optional demos
+
+Interactive demo (Streamlit is listed in `requirements.txt`; if it is missing, run `pip install streamlit`):
+
+```powershell
+streamlit run demo/app.py
+```
+
+Standalone HTML report (no server required):
+
+```powershell
+python demo/make_report.py
+```
+
+Run `python run.py` first. The HTML report is generated at `demo/report.html` and can be opened in any browser. It is generated locally and is not stored in git.
 
 ## Declared tools and models
 
-Python, pandas, openpyxl, numpy, Pydantic, pytest. Optional LLM: Llama 3.1 8B served locally (Ollama), called through the `openai` Python client against the local endpoint. Only the organizer-provided data and the mock municipality API are used.
+Python, pandas, openpyxl, numpy, Pydantic, pytest. Optional LLM: Llama 3.1 8B served locally (Ollama), called through the `openai` Python client against the local endpoint. Optional demo: Streamlit. Only the organizer-provided data and the mock municipality API are used.
 
 ## Known limits
 
@@ -139,19 +210,10 @@ Python, pandas, openpyxl, numpy, Pydantic, pytest. Optional LLM: Llama 3.1 8B se
 - The confidence score is a simple rule-based value, not a calibrated probability.
 - English only.
 
-## Optional demos
+## Team
 
-**Streamlit interactive demo:**
+Abdullah Ishtiaq Khan, Hydyr Babamuradov, Muhammed Adnan. University of Sharjah, supervised by Dr Ibrahim and Dr Bouziane.
 
-```powershell
-pip install streamlit
-streamlit run demo/app.py
-```
+## License
 
-**Standalone HTML report (no server required):**
-
-```powershell
-python demo/make_report.py
-```
-
-Run `python run.py` first. The HTML report is generated at `demo/report.html` and can be opened in any browser.
+MIT. See the `LICENSE` file.
